@@ -762,6 +762,7 @@ impl GitGraphApp {
             tab.search_results = None;
             tab.search_match_count = None;
             tab.search_error = None;
+            tab.recompute_visible_rows();
         }
         let id = tab.id;
         self.load_tab_graph(id, false, cx);

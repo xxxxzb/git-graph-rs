@@ -5,6 +5,8 @@ mod diff_parser;
 mod graph_canvas;
 mod modals;
 mod motion_fx;
+#[cfg(all(test, feature = "render-bench"))]
+mod render_bench;
 mod repo_tab;
 mod state;
 mod theme_presets;

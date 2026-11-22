@@ -6,6 +6,11 @@ members = [
     "crates/graph-layout",
     "crates/app",
 ]
+exclude = [
+    "crates/compat-gpui-pre",
+    "crates/compat-gpui-pre-platform",
+    "vendor/ely-core",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -57,3 +62,10 @@ git-graph-layout = { path = "crates/graph-layout" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[patch.crates-io]
+gpui-pre = { path = "crates/compat-gpui-pre" }
+gpui-pre-platform = { path = "crates/compat-gpui-pre-platform" }
+
+[patch."https://github.com/ELY-Open-Source/Ely-GPUI-Components"]
+ely-core = { path = "vendor/ely-core" }

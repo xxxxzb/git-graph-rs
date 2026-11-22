@@ -676,9 +676,9 @@ pub fn render_graph_table(
             )
             .into_any_element()
     } else {
-        // 预先将当前列表的只读快照打包给 uniform_list 闭包使用
-        let commits: Rc<Vec<GitCommit>> = Rc::new(tab.visible_commits());
-        let rows_layout: Rc<Vec<RowLayout>> = Rc::new(tab.layout.rows.clone());
+        // 预先将当前列表的只读共享快照打包给 uniform_list 闭包使用（O(1) Arc 克隆）
+        let commits = tab.visible_commits_snapshot();
+        let rows_layout = tab.layout_rows_snapshot();
         let repo_path = tab.path.clone();
         let loading_more = tab.loading_more;
         let weak_for_list = weak.clone();

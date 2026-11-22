@@ -11,7 +11,7 @@ use git_graph_core::types::{
     GitRepoInfo, UNCOMMITTED,
 };
 use git_graph_core::{ErrorKind, details, diff, status};
-use git_graph_layout::GraphLayout;
+use git_graph_layout::{GraphLayout, RowLayout};
 use git_graph_ops::{BranchSyncStatus, GitCli, RepoWatcher};
 use gpui::{Image, SharedString, Task, UniformListScrollHandle};
 
@@ -104,6 +104,8 @@ pub struct RepoTabState {
     pub filter: FilterCriteria,
     pub filtered_indices: Vec<usize>,
     pub layout: GraphLayout,
+    pub visible_commits_cache: Arc<Vec<GitCommit>>,
+    pub layout_rows_cache: Arc<Vec<RowLayout>>,
     pub uncommitted_count: usize,
 
     pub search_loading: bool,
@@ -173,6 +175,8 @@ impl RepoTabState {
             filter: FilterCriteria::default(),
             filtered_indices: Vec::new(),
             layout: GraphLayout::default(),
+            visible_commits_cache: Arc::new(Vec::new()),
+            layout_rows_cache: Arc::new(Vec::new()),
             uncommitted_count: 0,
             search_loading: false,
             search_results: None,
@@ -251,17 +255,29 @@ impl RepoTabState {
         self.filtered_indices.len()
     }
 
-    /// 获取当前可见提交列表快照（用于虚拟列表渲染）。
-    pub fn visible_commits(&self) -> Vec<GitCommit> {
-        if self.is_search_active()
+    /// 获取当前可见提交列表的只读共享快照（O(1) 克隆，由 `recompute_visible_rows` 维护）。
+    pub fn visible_commits_snapshot(&self) -> Arc<Vec<GitCommit>> {
+        Arc::clone(&self.visible_commits_cache)
+    }
+
+    /// 获取当前图谱行布局的只读共享快照（O(1) 克隆，由 `recompute_visible_rows` 维护）。
+    pub fn layout_rows_snapshot(&self) -> Arc<Vec<RowLayout>> {
+        Arc::clone(&self.layout_rows_cache)
+    }
+
+    fn sync_render_caches(&mut self) {
+        let commits = if self.is_search_active()
             && let Some(results) = &self.search_results
         {
-            return results.clone();
-        }
-        self.filtered_indices
-            .iter()
-            .filter_map(|&idx| self.all_commits.get(idx).cloned())
-            .collect()
+            results.clone()
+        } else {
+            self.filtered_indices
+                .iter()
+                .filter_map(|&idx| self.all_commits.get(idx).cloned())
+                .collect()
+        };
+        self.visible_commits_cache = Arc::new(commits);
+        self.layout_rows_cache = Arc::new(self.layout.rows.clone());
     }
 
     /// 当前视图是否需要截断指向列表外部的悬空连线（搜索、分支/作者筛选或已加载至底端）。
@@ -279,6 +295,7 @@ impl RepoTabState {
             if let Some(results) = &self.search_results {
                 let nodes: Vec<_> = results.iter().map(commit_to_node).collect();
                 self.layout = compute_graph_layout(&nodes, self.head_hash.as_deref(), true);
+                self.sync_render_caches();
                 return;
             }
             // 后台全历史搜索尚未返回时，先基于已加载页即时预过滤并保留可见父子连线、截断悬空线
@@ -289,6 +306,7 @@ impl RepoTabState {
                 .collect();
             self.filtered_indices = indices;
             self.layout = compute_graph_layout(&nodes, self.head_hash.as_deref(), true);
+            self.sync_render_caches();
             return;
         }
 
@@ -299,6 +317,7 @@ impl RepoTabState {
             .collect();
         self.filtered_indices = indices;
         self.layout = compute_graph_layout(&nodes, self.head_hash.as_deref(), truncate);
+        self.sync_render_caches();
     }
 
     /// 查找指定 hash 在当前可见行中的索引。

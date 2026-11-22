@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+render-bench = ["gpui/test-support", "gpui_platform/test-support"]
+
 [dependencies]
 anyhow.workspace = true
 directories.workspace = true

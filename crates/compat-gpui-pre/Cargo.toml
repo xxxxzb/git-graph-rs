@@ -1,0 +1,35 @@
+[package]
+name = "gpui-pre"
+version = "0.3.12"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Local compatibility shim forwarding gpui-pre 0.3.12 to gpui-fast 0.1.17."
+
+[lib]
+name = "gpui"
+path = "src/lib.rs"
+doctest = false
+
+[features]
+default = ["gpui_fast/default"]
+font-kit = ["gpui_fast/font-kit"]
+wayland = ["gpui_fast/wayland"]
+windows-manifest = ["gpui_fast/windows-manifest"]
+x11 = ["gpui_fast/x11"]
+bench = ["gpui_fast/bench"]
+bench-support = ["gpui_fast/bench-support"]
+hot-reload = ["gpui_fast/hot-reload"]
+inspector = ["gpui_fast/inspector"]
+leak-detection = ["gpui_fast/leak-detection"]
+objc2 = ["gpui_fast/objc2"]
+objc2-metal = ["gpui_fast/objc2-metal"]
+profiler = ["gpui_fast/profiler"]
+proptest = ["gpui_fast/proptest"]
+scap = ["gpui_fast/scap"]
+screen-capture = ["gpui_fast/screen-capture"]
+stacker = ["gpui_fast/stacker"]
+test-support = ["gpui_fast/test-support"]
+
+[dependencies]
+gpui_fast = { package = "gpui-fast", version = "0.1.17", default-features = false }

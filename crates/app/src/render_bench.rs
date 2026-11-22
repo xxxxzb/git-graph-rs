@@ -266,8 +266,10 @@ fn bench_render_frames() {
         Theme::set_mode_now(Mode::Light, cx);
     });
 
-    let mut persisted = PersistedState::default();
-    persisted.details_open = false;
+    let persisted = PersistedState {
+        details_open: false,
+        ..PersistedState::default()
+    };
 
     let mut window = app.open_window(move |window, cx| {
         GitGraphApp::new(Vec::new(), persisted, window, cx)

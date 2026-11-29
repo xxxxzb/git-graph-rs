@@ -1,13 +1,13 @@
 //! 主应用视图 `GitGraphApp`：macOS 融合标题栏、多仓库 Tab、异步调度、写操作、文件监听与全局壳层。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ely_core::buttons::{Button, ButtonVariant, IconButton};
 use ely_core::feedback::{EmptyState, Toast, ToastViewport, Toaster};
-use ely_core::forms::{InputEvent, TextInput};
+use ely_core::forms::{InputEvent, Switch, TextInput};
 use ely_core::layout::SplitPane;
 use ely_core::lists::{List, ListItem};
 use ely_core::menus::{ContextMenu, Menu, MenuItem, OverflowMenu};
@@ -40,8 +40,8 @@ use crate::repo_tab::{
     load_commit_details, load_file_diff, load_file_line_counts, load_repo_snapshot,
 };
 use crate::state::{
-    DEFAULT_UI_SCALE, MAX_UI_SCALE, MIN_UI_SCALE, PersistedState, ThemePreset, repo_display_name,
-    save_persisted_state, short_hash,
+    DEFAULT_UI_SCALE, MAX_UI_SCALE, MIN_UI_SCALE, PersistedState, RestoreSource, ThemePreset,
+    canonicalize_or_keep, repo_display_name, save_persisted_state, short_hash,
 };
 use crate::theme_presets::apply_theme_preset;
 use crate::ui_details::render_details_pane;
@@ -59,6 +59,7 @@ gpui::actions!(
         ToggleTheme,
         ToggleThemePreset,
         ToggleDetails,
+        ToggleRestoreLastSession,
         FocusSearch,
         ZoomIn,
         ZoomOut,
@@ -88,12 +89,42 @@ pub struct GitGraphApp {
     pub next_ctx_request_id: u64,
     pub cli: Option<GitCli>,
     pub scroll_latch: crate::ui_graph::HorizontalScrollLatch,
+    #[cfg(all(test, feature = "render-bench"))]
+    state_path_override: Option<PathBuf>,
 }
 
 impl GitGraphApp {
     pub fn new(
         initial_repos: Vec<PathBuf>,
         persisted: PersistedState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::init_with_state_path(
+            initial_repos,
+            persisted,
+            #[cfg(all(test, feature = "render-bench"))]
+            None,
+            window,
+            cx,
+        )
+    }
+
+    #[cfg(all(test, feature = "render-bench"))]
+    pub(crate) fn new_with_state_path(
+        initial_repos: Vec<PathBuf>,
+        persisted: PersistedState,
+        state_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::init_with_state_path(initial_repos, persisted, state_path, window, cx)
+    }
+
+    fn init_with_state_path(
+        initial_repos: Vec<PathBuf>,
+        persisted: PersistedState,
+        #[cfg(all(test, feature = "render-bench"))] state_path_override: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -136,10 +167,16 @@ impl GitGraphApp {
             next_ctx_request_id: 1,
             cli,
             scroll_latch: crate::ui_graph::HorizontalScrollLatch::default(),
+            #[cfg(all(test, feature = "render-bench"))]
+            state_path_override,
         };
 
-        for path in initial_repos {
-            app.open_repo_path(path, cx);
+        if initial_repos.is_empty() {
+            app.restore_session(cx);
+        } else {
+            for path in initial_repos {
+                app.open_repo_path(path, cx);
+            }
         }
 
         app
@@ -190,7 +227,137 @@ impl GitGraphApp {
     }
 
     fn save_state(&self) {
+        #[cfg(all(test, feature = "render-bench"))]
+        if let Some(path) = &self.state_path_override {
+            if let Err(err) = crate::state::save_state_to(path, &self.persisted) {
+                log::warn!("failed to save state to {}: {err}", path.display());
+            }
+            return;
+        }
         save_persisted_state(&self.persisted);
+    }
+
+    fn sync_open_session(&mut self) {
+        let open_repos: Vec<PathBuf> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        let active_repo = self.active_tab().map(|t| t.path.clone());
+        self.persisted.set_open_session(open_repos, active_repo);
+    }
+
+    fn find_tab_id_by_path(&self, target: &Path) -> Option<u64> {
+        let target_norm = canonicalize_or_keep(target);
+        self.tabs
+            .iter()
+            .find(|t| t.path == target || canonicalize_or_keep(&t.path) == target_norm)
+            .map(|t| t.id)
+    }
+
+    fn push_restored_tab(&mut self, engine: Engine, cx: &mut Context<Self>) {
+        let root = engine.root().to_path_buf();
+        if self.tabs.iter().any(|t| t.path == root) {
+            return;
+        }
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+
+        let mut tab = RepoTabState::new(tab_id, engine);
+        Self::attach_watcher(&mut tab, cx);
+
+        self.tabs.push(tab);
+        self.load_tab_graph(tab_id, false, cx);
+    }
+
+    fn restore_session(&mut self, cx: &mut Context<Self>) {
+        let targets = self.persisted.startup_restore_targets();
+        if targets.source == RestoreSource::None {
+            return;
+        }
+
+        let mut missing_repos = Vec::new();
+        match targets.source {
+            RestoreSource::None => return,
+            RestoreSource::RecentFallback => {
+                for path in &targets.repos {
+                    match Engine::open(path) {
+                        Ok(engine) => {
+                            self.push_restored_tab(engine, cx);
+                            break;
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "failed to restore recent fallback repo {}: {err}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
+            RestoreSource::LastSession => {
+                for path in &targets.repos {
+                    match Engine::open(path) {
+                        Ok(engine) => self.push_restored_tab(engine, cx),
+                        Err(err) => {
+                            log::warn!(
+                                "failed to restore session repo {}: {err}",
+                                path.display()
+                            );
+                            missing_repos.push(path.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.tabs.is_empty() {
+            let active_id = targets
+                .active
+                .as_deref()
+                .and_then(|p| self.find_tab_id_by_path(p))
+                .or_else(|| self.tabs.first().map(|t| t.id));
+            self.active_tab_id = active_id;
+            self.sync_search_input_to_active(cx);
+        }
+
+        if !self.tabs.is_empty() || !missing_repos.is_empty() {
+            self.sync_open_session();
+            self.save_state();
+        }
+
+        if !missing_repos.is_empty() {
+            let title = if missing_repos.len() == 1 {
+                "上次打开的仓库已不可用".to_string()
+            } else {
+                format!("{} 个上次打开的仓库已不可用", missing_repos.len())
+            };
+            let body = missing_repos
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("、");
+            self.push_toast(title, Severity::Warning, Some(body), cx);
+        }
+
+        if !self.tabs.is_empty() {
+            cx.notify();
+        }
+    }
+
+    pub fn set_restore_last_session(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.persisted.restore_last_session == enabled {
+            return;
+        }
+        self.persisted.restore_last_session = enabled;
+        self.save_state();
+        let title = if enabled {
+            "已开启：启动时恢复上次打开的仓库"
+        } else {
+            "已关闭：启动时显示欢迎页"
+        };
+        self.push_toast(title, Severity::Info, None, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_restore_last_session(&mut self, cx: &mut Context<Self>) {
+        self.set_restore_last_session(!self.persisted.restore_last_session, cx);
     }
 
     /* ---------- 仓库打开 / 切换 / 关闭 ---------- */
@@ -250,6 +417,7 @@ impl GitGraphApp {
         self.tabs.push(tab);
         self.active_tab_id = Some(tab_id);
         self.persisted.record_recent(&root);
+        self.sync_open_session();
         self.save_state();
         self.sync_search_input_to_active(cx);
 
@@ -308,6 +476,8 @@ impl GitGraphApp {
             self.active_tab_id = Some(tab_id);
             self.context_menu = None;
             self.opened_diff_stretches.clear();
+            self.sync_open_session();
+            self.save_state();
             self.sync_search_input_to_active(cx);
             cx.notify();
         }
@@ -328,6 +498,8 @@ impl GitGraphApp {
             self.active_tab_id = next;
             self.sync_search_input_to_active(cx);
         }
+        self.sync_open_session();
+        self.save_state();
         self.context_menu = None;
         cx.notify();
     }
@@ -485,7 +657,6 @@ impl GitGraphApp {
         let mut should_bump_details = false;
         if !self.persisted.details_open {
             self.persisted.details_open = true;
-            self.save_state();
             should_bump_details = true;
         }
         let Some(tab) = self.tab_by_id_mut(tab_id) else {
@@ -974,11 +1145,17 @@ impl GitGraphApp {
     }
 
     pub fn toggle_details_pane(&mut self, cx: &mut Context<Self>) {
+        if self
+            .active_tab()
+            .and_then(|t| t.selected_hash.as_ref())
+            .is_none()
+        {
+            return;
+        }
         self.persisted.details_open = !self.persisted.details_open;
         if self.persisted.details_open {
             self.details_open_serial = self.details_open_serial.saturating_add(1);
         }
-        self.save_state();
         cx.notify();
     }
 
@@ -2391,6 +2568,7 @@ impl GitGraphApp {
         let recent_menu = build_recent_repos_menu(
             &self.persisted.recent_repos,
             active_repo_path.as_deref(),
+            self.persisted.restore_last_session,
             &weak,
         );
         let recent_btn = OverflowMenu::new("titlebar-recent-repos", recent_menu)
@@ -2550,6 +2728,58 @@ impl GitGraphApp {
                 )
         });
 
+        let scale = self.ui_scale();
+        let restore_toggle_card = {
+            let weak_toggle = weak.clone();
+            div()
+                .w_full()
+                .max_w(px(520.0 * scale))
+                .mt_3()
+                .px_3()
+                .py_2p5()
+                .rounded(theme.radius(Radius::Md))
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.surface)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(theme.text_size(TextSize::Sm))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(colors.fg)
+                                .child("启动时恢复上次打开的仓库"),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.text_size(TextSize::Xs))
+                                .text_color(colors.fg_muted)
+                                .child("重新打开应用时自动恢复上次未关闭的仓库标签页"),
+                        ),
+                )
+                .child(
+                    Switch::new(
+                        "start-restore-last-session",
+                        self.persisted.restore_last_session,
+                    )
+                    .name("启动时恢复上次打开的仓库")
+                    .on_change(move |enabled, _, cx| {
+                        weak_toggle
+                            .update(cx, |this, cx| this.set_restore_last_session(enabled, cx))
+                            .ok();
+                    }),
+                )
+        };
+
         div()
             .size_full()
             .flex()
@@ -2559,7 +2789,7 @@ impl GitGraphApp {
             .p_6()
             .bg(colors.bg)
             .child(
-                div().w_full().max_w(px(560.0 * self.ui_scale())).child(
+                div().w_full().max_w(px(560.0 * scale)).child(
                     Stagger::new("start-page-stagger")
                         .entrance(Entrance::Rise)
                         .child(
@@ -2578,7 +2808,14 @@ impl GitGraphApp {
                                     .justify_center()
                                     .child(section),
                             )
-                        }),
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .child(restore_toggle_card),
+                        ),
                 ),
             )
             .into_any_element()
@@ -2600,7 +2837,9 @@ impl GitGraphApp {
                 let toolbar = render_filter_toolbar(self, tab, cx);
                 let graph_table = render_graph_table(self, tab, cx);
 
-                let main_area: AnyElement = if self.persisted.details_open {
+                let main_area: AnyElement = if self.persisted.details_open
+                    && tab.selected_hash.is_some()
+                {
                     let details_pane = render_details_pane(self, tab, cx);
                     let weak = cx.weak_entity();
                     let v_sizes = self.persisted.vertical_split;
@@ -2790,6 +3029,9 @@ impl Render for GitGraphApp {
             .on_action(cx.listener(|this, _: &ToggleDetails, _, cx| {
                 this.toggle_details_pane(cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleRestoreLastSession, _, cx| {
+                this.toggle_restore_last_session(cx);
+            }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.focus_search(window, cx);
             }))
@@ -2834,6 +3076,7 @@ fn recent_repo_menu_label(path: &std::path::Path, all_paths: &[PathBuf]) -> Stri
 fn build_recent_repos_menu(
     recent_repos: &[PathBuf],
     active_repo: Option<&std::path::Path>,
+    restore_last_session: bool,
     weak: &gpui::WeakEntity<GitGraphApp>,
 ) -> Menu {
     let recent_items: Vec<MenuItem> = if recent_repos.is_empty() {
@@ -2855,9 +3098,20 @@ fn build_recent_repos_menu(
             .collect()
     };
 
+    let weak_toggle = weak.clone();
     let weak_pick = weak.clone();
     let mut menu = Menu::new()
         .group("最近打开的仓库", recent_items)
+        .separator()
+        .item(
+            MenuItem::check("启动时恢复上次打开的仓库", restore_last_session).on_click(
+                move |_, cx| {
+                    weak_toggle
+                        .update(cx, |this, cx| this.toggle_restore_last_session(cx))
+                        .ok();
+                },
+            ),
+        )
         .separator()
         .item(
             MenuItem::new("打开其他本地仓库…")
@@ -2942,5 +3196,323 @@ mod tests {
         assert_eq!(recent_repo_menu_label(&paths[0], &paths), "app  (work)");
         assert_eq!(recent_repo_menu_label(&paths[1], &paths), "app  (personal)");
         assert_eq!(recent_repo_menu_label(&paths[2], &paths), "git-graph-rs");
+    }
+
+    #[cfg(feature = "render-bench")]
+    mod session_tests {
+        use std::process::Command;
+        use std::sync::Arc;
+
+        use ely_core::theme::{Mode, Theme};
+        use gpui::{TestApp, px, size};
+
+        use super::*;
+        use crate::state::load_state_from;
+
+        fn init_git_repo(path: &Path) -> PathBuf {
+            std::fs::create_dir_all(path).unwrap();
+            let status = Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git init failed for {}", path.display());
+            canonicalize_or_keep(path)
+        }
+
+        fn build_test_app() -> TestApp {
+            let mut app = TestApp::with_text_system_and_assets(
+                Arc::new(gpui::NoopTextSystem::new()),
+                Arc::new(ely_core::Assets),
+            );
+            app.update(|cx| {
+                Theme::init(cx);
+                apply_theme_preset(ThemePreset::Default, cx);
+                Theme::set_mode_now(Mode::Light, cx);
+            });
+            app
+        }
+
+        #[test]
+        fn session_restore_opens_tabs_preserves_order_and_syncs_changes() {
+            let dir = tempfile::tempdir().unwrap();
+            let repo_a = init_git_repo(&dir.path().join("repo-a"));
+            let repo_b = init_git_repo(&dir.path().join("repo-b"));
+            let state_file = dir.path().join("state.json");
+
+            let persisted = PersistedState {
+                recent_repos: vec![repo_b.clone(), repo_a.clone()],
+                open_repos: Some(vec![repo_a.clone(), repo_b.clone()]),
+                active_repo: Some(repo_a.clone()),
+                restore_last_session: true,
+                ..Default::default()
+            };
+
+            let mut app = build_test_app();
+            let state_override = state_file.clone();
+            let mut window = app.open_window(move |window, cx| {
+                GitGraphApp::new_with_state_path(
+                    Vec::new(),
+                    persisted,
+                    Some(state_override),
+                    window,
+                    cx,
+                )
+            });
+            window.simulate_resize(size(px(1200.0), px(800.0)));
+            window.draw();
+
+            let mut tab_b_id = 0;
+            let mut tab_a_id = 0;
+            window.update(|view, _, _| {
+                assert_eq!(view.tabs.len(), 2);
+                assert_eq!(view.tabs[0].path, repo_a);
+                assert_eq!(view.tabs[1].path, repo_b);
+                tab_a_id = view.tabs[0].id;
+                tab_b_id = view.tabs[1].id;
+                assert_eq!(view.active_tab_id, Some(tab_a_id));
+                assert_eq!(
+                    view.persisted.recent_repos,
+                    vec![repo_b.clone(), repo_a.clone()]
+                );
+            });
+
+            window.update(|view, _, cx| {
+                view.activate_tab(tab_b_id, cx);
+            });
+            let after_activate = load_state_from(&state_file).unwrap();
+            assert_eq!(after_activate.active_repo, Some(repo_b.clone()));
+            assert_eq!(
+                after_activate.open_repos,
+                Some(vec![repo_a.clone(), repo_b.clone()])
+            );
+
+            window.update(|view, _, cx| {
+                view.close_tab(tab_a_id, cx);
+            });
+            let after_close = load_state_from(&state_file).unwrap();
+            assert_eq!(after_close.open_repos, Some(vec![repo_b.clone()]));
+            assert_eq!(after_close.active_repo, Some(repo_b));
+        }
+
+        #[test]
+        fn restore_disabled_shows_start_page_and_toggle_persists() {
+            let dir = tempfile::tempdir().unwrap();
+            let repo_a = init_git_repo(&dir.path().join("repo-a"));
+            let state_file = dir.path().join("state.json");
+
+            let persisted = PersistedState {
+                recent_repos: vec![repo_a.clone()],
+                open_repos: Some(vec![repo_a]),
+                restore_last_session: false,
+                ..Default::default()
+            };
+
+            let mut app = build_test_app();
+            let state_override = state_file.clone();
+            let mut window = app.open_window(move |window, cx| {
+                GitGraphApp::new_with_state_path(
+                    Vec::new(),
+                    persisted,
+                    Some(state_override),
+                    window,
+                    cx,
+                )
+            });
+            window.simulate_resize(size(px(1200.0), px(800.0)));
+            window.draw();
+
+            window.update(|view, _, cx| {
+                assert!(view.tabs.is_empty());
+                assert_eq!(view.active_tab_id, None);
+                view.set_restore_last_session(true, cx);
+            });
+            window.draw();
+
+            let saved = load_state_from(&state_file).unwrap();
+            assert!(saved.restore_last_session);
+        }
+
+        #[test]
+        fn legacy_recent_fallback_opens_first_valid_repo_only() {
+            let dir = tempfile::tempdir().unwrap();
+            let missing = dir.path().join("missing-repo");
+            let repo_a = init_git_repo(&dir.path().join("repo-a"));
+            let repo_b = init_git_repo(&dir.path().join("repo-b"));
+            let state_file = dir.path().join("state.json");
+
+            let persisted = PersistedState {
+                recent_repos: vec![missing, repo_a.clone(), repo_b],
+                open_repos: None,
+                active_repo: None,
+                restore_last_session: true,
+                ..Default::default()
+            };
+
+            let mut app = build_test_app();
+            let state_override = state_file.clone();
+            let mut window = app.open_window(move |window, cx| {
+                GitGraphApp::new_with_state_path(
+                    Vec::new(),
+                    persisted,
+                    Some(state_override),
+                    window,
+                    cx,
+                )
+            });
+            window.update(|view, _, _| {
+                assert_eq!(view.tabs.len(), 1);
+                assert_eq!(view.tabs[0].path, repo_a);
+                assert_eq!(view.active_tab_id, Some(view.tabs[0].id));
+            });
+
+            let saved = load_state_from(&state_file).unwrap();
+            assert_eq!(saved.open_repos, Some(vec![repo_a.clone()]));
+            assert_eq!(saved.active_repo, Some(repo_a));
+        }
+
+        #[test]
+        fn cli_initial_repos_override_session_restore() {
+            let dir = tempfile::tempdir().unwrap();
+            let repo_a = init_git_repo(&dir.path().join("repo-a"));
+            let repo_b = init_git_repo(&dir.path().join("repo-b"));
+            let state_file = dir.path().join("state.json");
+
+            let persisted = PersistedState {
+                open_repos: Some(vec![repo_a]),
+                restore_last_session: true,
+                ..Default::default()
+            };
+
+            let mut app = build_test_app();
+            let state_override = state_file;
+            let repo_b_arg = repo_b.clone();
+            let mut window = app.open_window(move |window, cx| {
+                GitGraphApp::new_with_state_path(
+                    vec![repo_b_arg],
+                    persisted,
+                    Some(state_override),
+                    window,
+                    cx,
+                )
+            });
+            window.update(|view, _, _| {
+                assert_eq!(view.tabs.len(), 1);
+                assert_eq!(view.tabs[0].path, repo_b);
+            });
+        }
+
+        #[test]
+        fn restore_cleans_up_missing_session_paths() {
+            let dir = tempfile::tempdir().unwrap();
+            let missing = dir.path().join("missing-repo");
+            let repo_a = init_git_repo(&dir.path().join("repo-a"));
+            let state_file = dir.path().join("state.json");
+
+            let persisted = PersistedState {
+                open_repos: Some(vec![missing.clone(), repo_a.clone()]),
+                active_repo: Some(missing),
+                restore_last_session: true,
+                ..Default::default()
+            };
+
+            let mut app = build_test_app();
+            let state_override = state_file.clone();
+            let mut window = app.open_window(move |window, cx| {
+                GitGraphApp::new_with_state_path(
+                    Vec::new(),
+                    persisted,
+                    Some(state_override),
+                    window,
+                    cx,
+                )
+            });
+            window.update(|view, _, _| {
+                assert_eq!(view.tabs.len(), 1);
+                assert_eq!(view.tabs[0].path, repo_a);
+                assert_eq!(view.active_tab_id, Some(view.tabs[0].id));
+            });
+
+            let saved = load_state_from(&state_file).unwrap();
+            assert_eq!(saved.open_repos, Some(vec![repo_a.clone()]));
+            assert_eq!(saved.active_repo, Some(repo_a));
+        }
+
+        #[test]
+        fn startup_keeps_details_pane_collapsed_until_commit_selected() {
+            let dir = tempfile::tempdir().unwrap();
+            let repo_a = init_git_repo(&dir.path().join("repo-a"));
+            let commit_status = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "--allow-empty",
+                    "-q",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&repo_a)
+                .status()
+                .unwrap();
+            assert!(commit_status.success());
+            let head_out = Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_a)
+                .output()
+                .unwrap();
+            assert!(head_out.status.success());
+            let head_hash = String::from_utf8(head_out.stdout)
+                .unwrap()
+                .trim()
+                .to_string();
+
+            let state_file = dir.path().join("state.json");
+            let legacy_json = serde_json::json!({
+                "recent_repos": [repo_a],
+                "open_repos": [repo_a],
+                "active_repo": repo_a,
+                "restore_last_session": true,
+                "details_open": true
+            });
+            std::fs::write(&state_file, serde_json::to_string_pretty(&legacy_json).unwrap())
+                .unwrap();
+
+            let persisted = load_state_from(&state_file).unwrap();
+            assert!(!persisted.details_open);
+
+            let mut app = build_test_app();
+            let state_override = state_file;
+            let mut window = app.open_window(move |window, cx| {
+                GitGraphApp::new_with_state_path(
+                    Vec::new(),
+                    persisted,
+                    Some(state_override),
+                    window,
+                    cx,
+                )
+            });
+            window.simulate_resize(size(px(1200.0), px(800.0)));
+            window.draw();
+
+            window.update(|view, _, cx| {
+                assert!(!view.persisted.details_open);
+                assert!(view.active_tab().unwrap().selected_hash.is_none());
+                view.toggle_details_pane(cx);
+                assert!(!view.persisted.details_open);
+
+                view.select_commit(head_hash, cx);
+                assert!(view.persisted.details_open);
+                assert!(view.active_tab().unwrap().selected_hash.is_some());
+
+                view.toggle_details_pane(cx);
+                assert!(!view.persisted.details_open);
+                view.toggle_details_pane(cx);
+                assert!(view.persisted.details_open);
+            });
+            window.draw();
+        }
     }
 }

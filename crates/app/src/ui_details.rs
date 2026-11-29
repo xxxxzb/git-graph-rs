@@ -735,7 +735,24 @@ fn render_right_pane(
                 .child(SelectableText::new("diff-file-path", selected_file.path.clone())),
         )
         .children(stat_badge)
-        .child(layout_ctrl);
+        .child(layout_ctrl)
+        .child(
+            IconButton::new("toggle-details-btn", IconName::PanelBottom)
+                .variant(if app.persisted.details_open {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .size(ControlSize::Md)
+                .tooltip("显示 / 隐藏详情分栏")
+                .on_click({
+                    let weak = weak.clone();
+                    move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.toggle_details_pane(cx))
+                            .ok();
+                    }
+                }),
+        );
 
     let body: AnyElement = match &tab.file_view {
         None => div()

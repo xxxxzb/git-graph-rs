@@ -25,6 +25,28 @@ fn default_ui_scale() -> f32 {
     DEFAULT_UI_SCALE
 }
 
+fn default_restore_last_session() -> bool {
+    true
+}
+
+pub fn canonicalize_or_keep(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreSource {
+    None,
+    LastSession,
+    RecentFallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupRestore {
+    pub source: RestoreSource,
+    pub repos: Vec<PathBuf>,
+    pub active: Option<PathBuf>,
+}
+
 /// 5 列宽度持久化配置（像素）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -80,9 +102,14 @@ impl ThemePreset {
 #[serde(default)]
 pub struct PersistedState {
     pub recent_repos: Vec<PathBuf>,
+    pub open_repos: Option<Vec<PathBuf>>,
+    pub active_repo: Option<PathBuf>,
+    #[serde(default = "default_restore_last_session")]
+    pub restore_last_session: bool,
     pub dark_mode: bool,
     pub theme_preset: ThemePreset,
     pub column_widths: ColumnWidths,
+    #[serde(skip)]
     pub details_open: bool,
     pub vertical_split: [f32; 2],
     pub horizontal_split: [f32; 2],
@@ -94,10 +121,13 @@ impl Default for PersistedState {
     fn default() -> Self {
         Self {
             recent_repos: Vec::new(),
+            open_repos: None,
+            active_repo: None,
+            restore_last_session: true,
             dark_mode: false,
             theme_preset: ThemePreset::default(),
             column_widths: ColumnWidths::default(),
-            details_open: true,
+            details_open: false,
             vertical_split: [0.58, 0.42],
             horizontal_split: [0.36, 0.64],
             ui_scale: DEFAULT_UI_SCALE,
@@ -108,7 +138,7 @@ impl Default for PersistedState {
 impl PersistedState {
     /// 将仓库路径加入最近打开列表头部（去重并限制数量）。
     pub fn record_recent(&mut self, path: &Path) {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canonical = canonicalize_or_keep(path);
         self.recent_repos.retain(|existing| existing != &canonical);
         self.recent_repos.insert(0, canonical);
         self.recent_repos.truncate(MAX_RECENT_REPOS);
@@ -117,6 +147,77 @@ impl PersistedState {
     /// 从最近列表移除失效或手动删除的仓库。
     pub fn remove_recent(&mut self, path: &Path) {
         self.recent_repos.retain(|existing| existing != path);
+    }
+
+    pub fn set_open_session(&mut self, open_repos: Vec<PathBuf>, active_repo: Option<PathBuf>) {
+        let mut deduped = Vec::with_capacity(open_repos.len());
+        for path in open_repos {
+            let normalized = canonicalize_or_keep(&path);
+            if !deduped.contains(&normalized) {
+                deduped.push(normalized);
+            }
+        }
+        let normalized_active = active_repo
+            .map(|p| canonicalize_or_keep(&p))
+            .filter(|p| deduped.contains(p))
+            .or_else(|| deduped.first().cloned());
+
+        self.open_repos = Some(deduped);
+        self.active_repo = normalized_active;
+    }
+
+    pub fn startup_restore_targets(&self) -> StartupRestore {
+        if !self.restore_last_session {
+            return StartupRestore {
+                source: RestoreSource::None,
+                repos: Vec::new(),
+                active: None,
+            };
+        }
+
+        match &self.open_repos {
+            Some(open) => {
+                let mut repos = Vec::with_capacity(open.len());
+                for path in open {
+                    if !repos.contains(path) {
+                        repos.push(path.clone());
+                    }
+                }
+                if repos.is_empty() {
+                    return StartupRestore {
+                        source: RestoreSource::None,
+                        repos: Vec::new(),
+                        active: None,
+                    };
+                }
+                let active = self
+                    .active_repo
+                    .as_ref()
+                    .filter(|p| repos.contains(p))
+                    .cloned()
+                    .or_else(|| repos.first().cloned());
+                StartupRestore {
+                    source: RestoreSource::LastSession,
+                    repos,
+                    active,
+                }
+            }
+            None => {
+                if self.recent_repos.is_empty() {
+                    StartupRestore {
+                        source: RestoreSource::None,
+                        repos: Vec::new(),
+                        active: None,
+                    }
+                } else {
+                    StartupRestore {
+                        source: RestoreSource::RecentFallback,
+                        repos: self.recent_repos.clone(),
+                        active: None,
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -556,5 +657,125 @@ mod tests {
         let parsed: ColumnWidths = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed.graph, 150.0);
         assert!(!parsed.graph_manual);
+    }
+
+    #[test]
+    fn legacy_state_json_enables_restore_and_falls_back_to_recent() {
+        let legacy = r#"{"recent_repos":["/tmp/repo-a","/tmp/repo-b"],"dark_mode":false}"#;
+        let parsed: PersistedState = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.restore_last_session);
+        assert_eq!(parsed.open_repos, None);
+        assert_eq!(parsed.active_repo, None);
+
+        let targets = parsed.startup_restore_targets();
+        assert_eq!(targets.source, RestoreSource::RecentFallback);
+        assert_eq!(
+            targets.repos,
+            vec![PathBuf::from("/tmp/repo-a"), PathBuf::from("/tmp/repo-b")]
+        );
+        assert_eq!(targets.active, None);
+    }
+
+    #[test]
+    fn startup_restore_respects_toggle_and_empty_session() {
+        let empty = PersistedState::default();
+        assert_eq!(empty.startup_restore_targets().source, RestoreSource::None);
+
+        let disabled = PersistedState {
+            recent_repos: vec![PathBuf::from("/tmp/repo-a")],
+            open_repos: Some(vec![PathBuf::from("/tmp/repo-a")]),
+            active_repo: Some(PathBuf::from("/tmp/repo-a")),
+            restore_last_session: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            disabled.startup_restore_targets(),
+            StartupRestore {
+                source: RestoreSource::None,
+                repos: Vec::new(),
+                active: None,
+            }
+        );
+
+        let explicitly_closed = PersistedState {
+            recent_repos: vec![PathBuf::from("/tmp/repo-a")],
+            open_repos: Some(Vec::new()),
+            active_repo: None,
+            restore_last_session: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            explicitly_closed.startup_restore_targets(),
+            StartupRestore {
+                source: RestoreSource::None,
+                repos: Vec::new(),
+                active: None,
+            }
+        );
+    }
+
+    #[test]
+    fn open_session_dedups_preserves_order_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.json");
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+
+        let canon_a = std::fs::canonicalize(&repo_a).unwrap();
+        let canon_b = std::fs::canonicalize(&repo_b).unwrap();
+
+        let mut state = PersistedState::default();
+        state.set_open_session(
+            vec![repo_a.clone(), repo_b.clone(), repo_a.clone()],
+            Some(repo_b.clone()),
+        );
+        assert_eq!(state.open_repos, Some(vec![canon_a.clone(), canon_b.clone()]));
+        assert_eq!(state.active_repo, Some(canon_b.clone()));
+
+        save_state_to(&file, &state).unwrap();
+        let loaded = load_state_from(&file).unwrap();
+        assert_eq!(loaded, state);
+
+        let targets = loaded.startup_restore_targets();
+        assert_eq!(targets.source, RestoreSource::LastSession);
+        assert_eq!(targets.repos, vec![canon_a, canon_b.clone()]);
+        assert_eq!(targets.active, Some(canon_b));
+    }
+
+    #[test]
+    fn startup_restore_falls_back_active_to_first_when_missing() {
+        let state = PersistedState {
+            open_repos: Some(vec![
+                PathBuf::from("/tmp/repo-a"),
+                PathBuf::from("/tmp/repo-b"),
+            ]),
+            active_repo: Some(PathBuf::from("/tmp/repo-other")),
+            restore_last_session: true,
+            ..Default::default()
+        };
+        let targets = state.startup_restore_targets();
+        assert_eq!(targets.source, RestoreSource::LastSession);
+        assert_eq!(targets.active, Some(PathBuf::from("/tmp/repo-a")));
+    }
+
+    #[test]
+    fn persisted_state_always_starts_with_details_closed() {
+        assert!(!PersistedState::default().details_open);
+
+        let legacy = r#"{"details_open":true,"dark_mode":false}"#;
+        let parsed: PersistedState = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.details_open);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.json");
+        let state = PersistedState {
+            details_open: true,
+            ..Default::default()
+        };
+        save_state_to(&file, &state).unwrap();
+        let reloaded = load_state_from(&file).unwrap();
+        assert!(!reloaded.details_open);
     }
 }

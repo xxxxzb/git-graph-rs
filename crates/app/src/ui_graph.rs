@@ -497,22 +497,6 @@ pub fn render_filter_toolbar(
             }
         });
 
-    let toggle_details_btn = IconButton::new("toggle-details-btn", IconName::PanelBottom)
-        .variant(if app.persisted.details_open {
-            ButtonVariant::Secondary
-        } else {
-            ButtonVariant::Ghost
-        })
-        .size(ControlSize::Md)
-        .tooltip("显示 / 隐藏详情分栏")
-        .on_click({
-            let weak = weak.clone();
-            move |_, _, cx| {
-                weak.update(cx, |this, cx| this.toggle_details_pane(cx))
-                    .ok();
-            }
-        });
-
     div()
         .w_full()
         .bg(colors.surface)
@@ -533,11 +517,7 @@ pub fn render_filter_toolbar(
                         .child(search_box)
                         .children(search_status),
                 )
-                .child(
-                    ToolbarGroup::new()
-                        .child(jump_head_btn)
-                        .child(toggle_details_btn),
-                ),
+                .child(ToolbarGroup::new().child(jump_head_btn)),
         )
         .into_any_element()
 }

@@ -24,7 +24,7 @@ use gpui::{
 
 use crate::app_view::{
     CloseActiveTab, FocusSearch, GitGraphApp, OpenRepository, QuitApp, RefreshGraph, ToggleDetails,
-    ToggleTheme, ToggleThemePreset, ZoomIn, ZoomOut, ZoomReset,
+    ToggleRestoreLastSession, ToggleTheme, ToggleThemePreset, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::state::load_persisted_state;
 use crate::theme_presets::apply_theme_preset;
@@ -41,6 +41,8 @@ fn app_menus() -> Vec<Menu> {
             items: vec![
                 MenuItem::action("打开仓库…", OpenRepository),
                 MenuItem::action("关闭当前标签", CloseActiveTab),
+                MenuItem::separator(),
+                MenuItem::action("切换启动时恢复上次会话", ToggleRestoreLastSession),
             ],
             disabled: false,
         },

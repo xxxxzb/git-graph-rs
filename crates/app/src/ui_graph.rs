@@ -854,7 +854,7 @@ pub fn render_graph_table(
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 weak_click
                                     .update(cx, |this, cx| {
-                                        this.select_commit(commit_for_click.hash.clone(), cx);
+                                        this.click_commit_row(commit_for_click.hash.clone(), cx);
                                     })
                                     .ok();
                             })

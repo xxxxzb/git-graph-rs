@@ -650,6 +650,18 @@ impl GitGraphApp {
         self.load_tab_graph(id, true, cx);
     }
 
+    /// 点击提交列表行：若当前已选中该提交且详情分栏已展开，则收起详情分栏；否则选中并展开。
+    pub fn click_commit_row(&mut self, hash: String, cx: &mut Context<Self>) {
+        let is_same_open = self.persisted.details_open
+            && self.active_tab().and_then(|t| t.selected_hash.as_deref()) == Some(hash.as_str());
+        if is_same_open {
+            self.persisted.details_open = false;
+            cx.notify();
+            return;
+        }
+        self.select_commit(hash, cx);
+    }
+
     pub fn select_commit(&mut self, hash: String, cx: &mut Context<Self>) {
         let Some(tab_id) = self.active_tab_id else {
             return;
@@ -3568,9 +3580,23 @@ mod tests {
                 view.toggle_details_pane(cx);
                 assert!(!view.persisted.details_open);
 
-                view.select_commit(head_hash, cx);
+                view.select_commit(head_hash.clone(), cx);
                 assert!(view.persisted.details_open);
                 assert!(view.active_tab().unwrap().selected_hash.is_some());
+
+                // 再次点击同一条提交 -> 收起详情分栏
+                view.click_commit_row(head_hash.clone(), cx);
+                assert!(!view.persisted.details_open);
+                assert_eq!(
+                    view.active_tab().unwrap().selected_hash.as_deref(),
+                    Some(head_hash.as_str())
+                );
+
+                // 第三次点击同一条提交 -> 重新滑出详情分栏
+                let prev_serial = view.details_open_serial;
+                view.click_commit_row(head_hash, cx);
+                assert!(view.persisted.details_open);
+                assert!(view.details_open_serial > prev_serial);
 
                 view.toggle_details_pane(cx);
                 assert!(!view.persisted.details_open);

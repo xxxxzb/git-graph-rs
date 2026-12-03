@@ -12,7 +12,7 @@ use ely_core::overlays::{ConfirmDialog, Dialog, PromptDialog};
 use ely_core::primitives::{IconName, Severity};
 use ely_core::theme::{ActiveTheme, ControlSize, TextSize};
 use git_graph_core::types::GitCommit;
-use git_graph_ops::{PushForceMode, PushOptions, ResetMode, SafetyWarning};
+use git_graph_ops::{PushForceMode, PushOptions, PushTagOptions, ResetMode, SafetyWarning};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Entity, IntoElement, ParentElement, Pixels, Point,
     SharedString, Styled, Window, div,
@@ -21,7 +21,7 @@ use gpui::{
 use crate::app_view::GitGraphApp;
 use crate::motion_fx::{
     next_shake_serial, validate_create_branch_name, validate_push_branch_inputs,
-    validate_rename_branch_name, validate_tag_name,
+    validate_push_tag_inputs, validate_rename_branch_name, validate_tag_name,
 };
 use crate::state::short_hash;
 
@@ -116,6 +116,15 @@ pub enum ActiveModal {
         shake_serial: u64,
         validation_error: Option<SharedString>,
     },
+    PushTag {
+        repo_path: PathBuf,
+        tag_name: String,
+        remotes: Vec<String>,
+        selected_remote: String,
+        force: bool,
+        shake_serial: u64,
+        validation_error: Option<SharedString>,
+    },
     SafetyConfirm {
         warning: SafetyWarning,
         confirm_label: SharedString,
@@ -154,6 +163,11 @@ impl ActiveModal {
                 shake_serial,
                 validation_error,
                 ..
+            }
+            | Self::PushTag {
+                shake_serial,
+                validation_error,
+                ..
             } => {
                 *validation_error = Some(msg);
                 Some(next_shake_serial(shake_serial))
@@ -171,6 +185,16 @@ pub struct PushDefaults {
     pub set_upstream: bool,
 }
 
+/// 从仓库 remotes 列表中选择默认远端：优先 `origin`，否则取首个 remote，无则为空字符串。
+pub fn default_remote(remotes: &[String]) -> String {
+    remotes
+        .iter()
+        .find(|r| r.as_str() == "origin")
+        .cloned()
+        .or_else(|| remotes.first().cloned())
+        .unwrap_or_default()
+}
+
 /// 根据目标分支的 upstream 与仓库 remotes 列表计算推送弹窗默认参数：
 /// - 默认远端优先取该分支 upstream 的 remote，无则优先 `origin`，再否则取首个 remote
 /// - 远程分支名默认与本地分支同名
@@ -180,15 +204,6 @@ pub fn compute_push_defaults(
     upstream: Option<&str>,
     remotes: &[String],
 ) -> PushDefaults {
-    let fallback_remote = || {
-        remotes
-            .iter()
-            .find(|r| r.as_str() == "origin")
-            .cloned()
-            .or_else(|| remotes.first().cloned())
-            .unwrap_or_default()
-    };
-
     let upstream_remote = upstream.and_then(|up| {
         // 优先最长前缀匹配已知 remote，兼容名称中包含 `/` 的 remote
         remotes
@@ -203,7 +218,7 @@ pub fn compute_push_defaults(
             })
     });
 
-    let remote = upstream_remote.unwrap_or_else(fallback_remote);
+    let remote = upstream_remote.unwrap_or_else(|| default_remote(remotes));
     PushDefaults {
         remote,
         remote_branch: local_branch.to_string(),
@@ -276,6 +291,10 @@ pub enum ContextMenuAction {
         repo_path: PathBuf,
         full_name: String,
         local_name: String,
+    },
+    PushTag {
+        repo_path: PathBuf,
+        name: String,
     },
     DeleteTag {
         repo_path: PathBuf,
@@ -464,6 +483,14 @@ pub fn build_context_menu_spec(target: &ContextMenuTarget) -> ContextMenuSpec {
             heading: truncate_heading(&format!("标签 {name}"), 36),
             entries: vec![
                 ContextMenuEntry::Item {
+                    label: format!("推送标签 \"{name}\" 到远程…"),
+                    icon: Some(IconName::CloudUpload),
+                    action: ContextMenuAction::PushTag {
+                        repo_path: repo_path.clone(),
+                        name: name.clone(),
+                    },
+                },
+                ContextMenuEntry::Item {
                     label: format!("删除标签 {name}…"),
                     icon: Some(IconName::Trash2),
                     action: ContextMenuAction::DeleteTag {
@@ -471,6 +498,7 @@ pub fn build_context_menu_spec(target: &ContextMenuTarget) -> ContextMenuSpec {
                         name: name.clone(),
                     },
                 },
+                ContextMenuEntry::Separator,
                 ContextMenuEntry::Item {
                     label: "复制标签名".to_string(),
                     icon: Some(IconName::Copy),
@@ -751,6 +779,12 @@ fn dispatch_context_menu_action(
                     window,
                     cx,
                 );
+            })
+            .ok();
+        }
+        ContextMenuAction::PushTag { repo_path, name } => {
+            app.update(cx, |this, cx| {
+                this.open_push_tag_modal(repo_path.clone(), name.clone(), cx);
             })
             .ok();
         }
@@ -1535,6 +1569,156 @@ pub fn render_active_modal(
                 })
                 .into_any_element()
         }
+        ActiveModal::PushTag {
+            repo_path,
+            tag_name,
+            remotes,
+            selected_remote,
+            force,
+            shake_serial,
+            validation_error,
+        } => {
+            let repo = repo_path.clone();
+            let theme = cx.theme();
+            let shown_error = validation_error
+                .as_ref()
+                .filter(|_| validate_push_tag_inputs(tag_name, selected_remote).is_err());
+
+            let remote_choices: Vec<Choice> = remotes
+                .iter()
+                .map(|r| Choice::new(r.clone(), r.clone()))
+                .collect();
+            let remote_select = Select::new("push-tag-remote-select", remote_choices)
+                .size(ControlSize::Md)
+                .placeholder("无可用远程仓库")
+                .disabled(remotes.is_empty())
+                .selected(selected_remote.clone())
+                .on_change({
+                    let app = app_entity.clone();
+                    move |value, _, cx| {
+                        let next_remote = value.to_string();
+                        app.update(cx, |this, cx| {
+                            if let Some(ActiveModal::PushTag {
+                                selected_remote, ..
+                            }) = &mut this.modal
+                            {
+                                *selected_remote = next_remote;
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    }
+                });
+
+            let warning_callout: Option<AnyElement> = if remotes.is_empty() {
+                Some(
+                    Callout::new(Severity::Warning)
+                        .title("未配置远程仓库")
+                        .child("请先为当前仓库添加 remote 后再执行推送。")
+                        .into_any_element(),
+                )
+            } else if *force {
+                Some(
+                    Callout::new(Severity::Danger)
+                        .title("高危提醒：已启用 --force 强制覆盖")
+                        .child("若远端已存在同名标签，将强制覆盖其指向的提交。")
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+
+            let field_label = |text: &'static str| {
+                div()
+                    .text_size(theme.text_size(TextSize::Sm))
+                    .text_color(theme.colors.fg_muted)
+                    .child(text)
+            };
+
+            let submit_tag = tag_name.clone();
+            let submit_remote = selected_remote.clone();
+            let submit_force = *force;
+
+            Dialog::new("push-tag-dialog", format!("推送标签 {tag_name} 到远程"), close_fn)
+                .child(entrance_wrap(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            Shake::new("modal-input-shake", *shake_serial).child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(field_label("目标远端 (Remote)"))
+                                    .child(remote_select)
+                                    .children(error_banner(shown_error, cx)),
+                            ),
+                        )
+                        .child(
+                            Checkbox::new("push-tag-force", *force)
+                                .label("强制覆盖远端同名标签 (--force)")
+                                .on_change({
+                                    let app = app_entity.clone();
+                                    move |checked, _, cx| {
+                                        app.update(cx, |this, cx| {
+                                            if let Some(ActiveModal::PushTag { force, .. }) =
+                                                &mut this.modal
+                                            {
+                                                *force = checked;
+                                                cx.notify();
+                                            }
+                                        })
+                                        .ok();
+                                    }
+                                }),
+                        )
+                        .children(warning_callout),
+                ))
+                .action(|close| {
+                    Button::new("push-tag-cancel", "取消")
+                        .variant(ButtonVariant::Ghost)
+                        .on_click(move |_, window, cx| close(window, cx))
+                })
+                .action({
+                    let app = app_entity.clone();
+                    move |close| {
+                        let btn = Button::new("push-tag-submit", "推送").variant(
+                            if submit_force {
+                                ButtonVariant::Danger
+                            } else {
+                                ButtonVariant::Primary
+                            },
+                        );
+                        btn.on_click(move |_, window, cx| {
+                            if let Err(err_msg) =
+                                validate_push_tag_inputs(&submit_tag, &submit_remote)
+                            {
+                                app.update(cx, |this, cx| {
+                                    if let Some(m) = &mut this.modal {
+                                        m.trigger_validation_error(err_msg);
+                                        cx.notify();
+                                    }
+                                })
+                                .ok();
+                                return;
+                            }
+                            let opts = PushTagOptions {
+                                remote: submit_remote.clone(),
+                                tag: submit_tag.clone(),
+                                force: submit_force,
+                            };
+                            close(window, cx);
+                            app.update(cx, |this, cx| {
+                                this.run_push_tag(repo.clone(), opts.clone(), cx);
+                            })
+                            .ok();
+                        })
+                    }
+                })
+                .into_any_element()
+        }
         ActiveModal::SafetyConfirm {
             warning,
             confirm_label,
@@ -1754,8 +1938,20 @@ mod tests {
         assert_eq!(tag.heading, "标签 v2.1.0");
         assert_eq!(
             item_labels(&tag.entries),
-            vec!["删除标签 v2.1.0…", "复制标签名"]
+            vec![
+                "推送标签 \"v2.1.0\" 到远程…",
+                "删除标签 v2.1.0…",
+                "---",
+                "复制标签名",
+            ]
         );
+        assert!(matches!(
+            &tag.entries[0],
+            ContextMenuEntry::Item {
+                action: ContextMenuAction::PushTag { name, .. },
+                ..
+            } if name == "v2.1.0"
+        ));
 
         let stash = build_context_menu_spec(&ContextMenuTarget::Stash {
             repo_path: sample_repo(),
@@ -1820,6 +2016,7 @@ mod tests {
                     | ContextMenuAction::PushBranch { .. }
                     | ContextMenuAction::RenameBranch { .. }
                     | ContextMenuAction::DeleteBranch { .. }
+                    | ContextMenuAction::PushTag { .. }
                     | ContextMenuAction::DeleteTag { .. },
                 ..
             }

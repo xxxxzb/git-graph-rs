@@ -5,8 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use git_graph_ops::{
-    BranchSyncStatus, GitCli, OpsError, PushForceMode, PushOptions, RepoWatcher, ResetMode,
-    SafetyRisk, SyncOutcome, WatchEvent, check_checkout_safety, check_reset_safety,
+    BranchSyncStatus, GitCli, OpsError, PushForceMode, PushOptions, PushTagOptions, RepoWatcher,
+    ResetMode, SafetyRisk, SyncOutcome, WatchEvent, check_checkout_safety, check_reset_safety,
 };
 use tempfile::TempDir;
 
@@ -834,4 +834,97 @@ fn sync_branch_aborts_on_pull_conflict_without_pushing() {
     // Working tree is in conflict state (UNMERGED) rather than pushed
     let status = cli.run(repo1, ["status", "--porcelain"]).unwrap().stdout;
     assert!(status.contains("UU base.txt"));
+}
+
+#[test]
+fn push_tag_pushes_single_tag_and_supports_force_overwrite() {
+    let (remote_dir, dir1, _dir2, cli) = setup_bare_and_two_clones();
+    let repo1 = dir1.path();
+
+    let c1 = commit_file(&cli, repo1, "release.txt", "v1\n", "release 1");
+    let c2 = commit_file(&cli, repo1, "release.txt", "v2\n", "release 2");
+
+    // Create two local tags and a same-named branch to verify explicit refs/tags refspec avoids ambiguity.
+    cli.create_tag(repo1, "v1.0.0", &c1, Some("release v1.0.0"))
+        .unwrap();
+    cli.create_tag(repo1, "v1.1.0", &c2, None).unwrap();
+    cli.create_branch(repo1, "v1.0.0", Some(&c2), false)
+        .unwrap();
+
+    cli.push_tag(
+        repo1,
+        &PushTagOptions {
+            remote: "origin".to_string(),
+            tag: "v1.0.0".to_string(),
+            force: false,
+        },
+    )
+    .expect("push_tag should push v1.0.0");
+
+    let remote_refs = cli.run(remote_dir.path(), ["show-ref"]).unwrap().stdout;
+    assert!(remote_refs.contains("refs/tags/v1.0.0"));
+    assert!(
+        !remote_refs.contains("refs/tags/v1.1.0"),
+        "push_tag must not push other local tags"
+    );
+    assert!(
+        !remote_refs.contains("refs/heads/v1.0.0"),
+        "push_tag must push the tag ref, not a same-named branch"
+    );
+
+    // Move local tag v1.0.0 to c2: non-force push fails, force push updates remote tag.
+    cli.delete_tag(repo1, "v1.0.0").unwrap();
+    cli.create_tag(repo1, "v1.0.0", &c2, None).unwrap();
+
+    let rejected = cli.push_tag(
+        repo1,
+        &PushTagOptions {
+            remote: "origin".to_string(),
+            tag: "v1.0.0".to_string(),
+            force: false,
+        },
+    );
+    assert!(matches!(rejected, Err(OpsError::CommandFailed { .. })));
+
+    cli.push_tag(
+        repo1,
+        &PushTagOptions {
+            remote: "origin".to_string(),
+            tag: "v1.0.0".to_string(),
+            force: true,
+        },
+    )
+    .expect("force push_tag should overwrite remote tag");
+
+    let remote_tag_oid = cli
+        .run(remote_dir.path(), ["rev-parse", "refs/tags/v1.0.0^{commit}"])
+        .unwrap()
+        .stdout
+        .trim()
+        .to_string();
+    assert_eq!(remote_tag_oid, c2);
+
+    // Input validation rejects empty or flag-like values.
+    assert!(matches!(
+        cli.push_tag(
+            repo1,
+            &PushTagOptions {
+                remote: "".to_string(),
+                tag: "v1.0.0".to_string(),
+                force: false,
+            },
+        ),
+        Err(OpsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        cli.push_tag(
+            repo1,
+            &PushTagOptions {
+                remote: "origin".to_string(),
+                tag: "--all".to_string(),
+                force: false,
+            },
+        ),
+        Err(OpsError::InvalidInput(_))
+    ));
 }

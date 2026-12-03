@@ -21,8 +21,8 @@ use ely_git::DiffLayout;
 use git_graph_core::api::Engine;
 use git_graph_core::types::UNCOMMITTED;
 use git_graph_ops::{
-    BranchSyncStatus, GitCli, PushForceMode, PushOptions, RepoWatcher, ResetMode, WatchEvent,
-    check_checkout_safety, check_reset_safety,
+    BranchSyncStatus, GitCli, PushForceMode, PushOptions, PushTagOptions, RepoWatcher, ResetMode,
+    WatchEvent, check_checkout_safety, check_reset_safety,
 };
 use gpui::{
     AnyElement, Axis, Context, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement,
@@ -32,7 +32,7 @@ use gpui::{
 
 use crate::modals::{
     ActiveModal, ContextMenuState, ContextMenuTarget, PendingWriteOp, build_context_menu,
-    compute_push_defaults, render_active_modal,
+    compute_push_defaults, default_remote, render_active_modal,
 };
 use crate::motion_fx::RubberBandSpring;
 use crate::repo_tab::{
@@ -1646,6 +1646,41 @@ impl GitGraphApp {
         .detach();
     }
 
+    pub fn open_push_tag_modal(
+        &mut self,
+        repo_path: PathBuf,
+        tag_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cli) = self.ensure_cli(cx) else {
+            return;
+        };
+        let repo_bg = repo_path.clone();
+        cx.spawn(async move |weak, cx| {
+            let remotes = cx
+                .background_spawn(async move { cli.list_remotes(&repo_bg).unwrap_or_default() })
+                .await;
+
+            weak.update(cx, |this, cx| {
+                let selected_remote = default_remote(&remotes);
+                this.set_modal(
+                    ActiveModal::PushTag {
+                        repo_path,
+                        tag_name,
+                        remotes,
+                        selected_remote,
+                        force: false,
+                        shake_serial: 0,
+                        validation_error: None,
+                    },
+                    cx,
+                );
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /* ---------- 后台写操作与防数据丢失安全检查 ---------- */
 
     fn ensure_cli(&self, cx: &mut Context<Self>) -> Option<GitCli> {
@@ -1805,6 +1840,36 @@ impl GitGraphApp {
                     &repo_for_refresh,
                     format!("已推送 {target_label}"),
                     "推送分支失败",
+                    None,
+                    res,
+                    cx,
+                );
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn run_push_tag(
+        &mut self,
+        repo_path: PathBuf,
+        options: PushTagOptions,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cli) = self.ensure_cli(cx) else {
+            return;
+        };
+        let repo_for_refresh = repo_path.clone();
+        let ok_title = format!("已推送标签 {} 到 {}", options.tag, options.remote);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_spawn(async move { cli.push_tag(&repo_path, &options).map(|_| ()) })
+                .await;
+            weak.update(cx, |this, cx| {
+                this.finish_write_op(
+                    &repo_for_refresh,
+                    ok_title,
+                    "推送标签失败",
                     None,
                     res,
                     cx,

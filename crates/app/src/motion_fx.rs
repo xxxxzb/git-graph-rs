@@ -303,6 +303,15 @@ pub fn validate_push_branch_inputs(
     validate_git_ref_name(remote_branch, "远程分支")
 }
 
+/// 校验「推送标签」弹窗输入。
+pub fn validate_push_tag_inputs(tag: &str, remote: &str) -> Result<(), &'static str> {
+    validate_tag_name(tag)?;
+    if remote.trim().is_empty() {
+        return Err("请先配置并选择目标远端 (Remote)");
+    }
+    Ok(())
+}
+
 /// 递增模态弹窗校验失败轻晃序列号（供 `Shake` 绑定键使用）。
 pub fn next_shake_serial(serial: &mut u64) -> u64 {
     *serial = serial.saturating_add(1);
@@ -455,6 +464,10 @@ mod tests {
         assert!(validate_push_branch_inputs("main", "", "main").is_err());
         assert!(validate_push_branch_inputs("main", "origin", "").is_err());
         assert!(validate_push_branch_inputs("main", "origin", "main").is_ok());
+
+        assert!(validate_push_tag_inputs("", "origin").is_err());
+        assert!(validate_push_tag_inputs("v1.0.0", "").is_err());
+        assert!(validate_push_tag_inputs("v1.0.0", "origin").is_ok());
 
         let mut shake_serial = 0_u64;
         assert_eq!(next_shake_serial(&mut shake_serial), 1);

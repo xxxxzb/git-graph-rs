@@ -54,6 +54,14 @@ pub struct PushOptions {
     pub force: PushForceMode,
 }
 
+/// Options controlling [`GitCli::push_tag`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushTagOptions {
+    pub remote: String,
+    pub tag: String,
+    pub force: bool,
+}
+
 /// Summary of a completed [`GitCli::sync_branch`] operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncOutcome {
@@ -172,6 +180,26 @@ impl GitCli {
         validate_non_flag(name, "tag name")?;
         self.run(repo, ["tag", "-d", name])?;
         Ok(())
+    }
+
+    /// Pushes a single local tag to `remote`, optionally overwriting an existing remote tag.
+    pub fn push_tag(
+        &self,
+        repo: impl AsRef<Path>,
+        options: &PushTagOptions,
+    ) -> Result<CommandOutput> {
+        validate_non_flag(&options.remote, "remote")?;
+        validate_non_flag(&options.tag, "tag name")?;
+
+        let refspec = format!("refs/tags/{tag}:refs/tags/{tag}", tag = options.tag);
+        let mut args = vec!["push"];
+        if options.force {
+            args.push("--force");
+        }
+        args.push(&options.remote);
+        args.push(&refspec);
+
+        self.run(repo, args)
     }
 
     // -------------------------------------------------------------------------

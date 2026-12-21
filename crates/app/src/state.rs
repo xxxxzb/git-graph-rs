@@ -166,6 +166,49 @@ impl PersistedState {
         self.active_repo = normalized_active;
     }
 
+    fn open_session_restore_targets(&self) -> StartupRestore {
+        let Some(open) = &self.open_repos else {
+            return StartupRestore {
+                source: RestoreSource::None,
+                repos: Vec::new(),
+                active: None,
+            };
+        };
+
+        let mut repos = Vec::with_capacity(open.len());
+        for path in open {
+            if !repos.contains(path) {
+                repos.push(path.clone());
+            }
+        }
+        if repos.is_empty() {
+            return StartupRestore {
+                source: RestoreSource::None,
+                repos: Vec::new(),
+                active: None,
+            };
+        }
+
+        let active = self
+            .active_repo
+            .as_ref()
+            .filter(|p| repos.contains(p))
+            .cloned()
+            .or_else(|| repos.first().cloned());
+        StartupRestore {
+            source: RestoreSource::LastSession,
+            repos,
+            active,
+        }
+    }
+
+    /// 同一进程内重新打开主窗口时的恢复目标。
+    ///
+    /// 关闭窗口并未退出应用，因此不受「启动时恢复上次会话」开关影响，始终回到关闭前的仓库标签。
+    pub fn reopen_session_targets(&self) -> StartupRestore {
+        self.open_session_restore_targets()
+    }
+
     pub fn startup_restore_targets(&self) -> StartupRestore {
         if !self.restore_last_session {
             return StartupRestore {
@@ -176,32 +219,7 @@ impl PersistedState {
         }
 
         match &self.open_repos {
-            Some(open) => {
-                let mut repos = Vec::with_capacity(open.len());
-                for path in open {
-                    if !repos.contains(path) {
-                        repos.push(path.clone());
-                    }
-                }
-                if repos.is_empty() {
-                    return StartupRestore {
-                        source: RestoreSource::None,
-                        repos: Vec::new(),
-                        active: None,
-                    };
-                }
-                let active = self
-                    .active_repo
-                    .as_ref()
-                    .filter(|p| repos.contains(p))
-                    .cloned()
-                    .or_else(|| repos.first().cloned());
-                StartupRestore {
-                    source: RestoreSource::LastSession,
-                    repos,
-                    active,
-                }
-            }
+            Some(_) => self.open_session_restore_targets(),
             None => {
                 if self.recent_repos.is_empty() {
                     StartupRestore {
@@ -758,6 +776,48 @@ mod tests {
         let targets = state.startup_restore_targets();
         assert_eq!(targets.source, RestoreSource::LastSession);
         assert_eq!(targets.active, Some(PathBuf::from("/tmp/repo-a")));
+    }
+
+    #[test]
+    fn reopen_restores_window_session_regardless_of_startup_toggle() {
+        let state = PersistedState {
+            open_repos: Some(vec![
+                PathBuf::from("/tmp/repo-a"),
+                PathBuf::from("/tmp/repo-b"),
+            ]),
+            active_repo: Some(PathBuf::from("/tmp/repo-b")),
+            restore_last_session: false,
+            ..Default::default()
+        };
+        let startup = state.startup_restore_targets();
+        assert_eq!(startup.source, RestoreSource::None);
+
+        let reopened = state.reopen_session_targets();
+        assert_eq!(reopened.source, RestoreSource::LastSession);
+        assert_eq!(
+            reopened.repos,
+            vec![PathBuf::from("/tmp/repo-a"), PathBuf::from("/tmp/repo-b")]
+        );
+        assert_eq!(reopened.active, Some(PathBuf::from("/tmp/repo-b")));
+    }
+
+    #[test]
+    fn reopen_keeps_explicitly_empty_session_empty() {
+        let state = PersistedState {
+            recent_repos: vec![PathBuf::from("/tmp/repo-a")],
+            open_repos: Some(Vec::new()),
+            active_repo: None,
+            restore_last_session: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            state.reopen_session_targets(),
+            StartupRestore {
+                source: RestoreSource::None,
+                repos: Vec::new(),
+                active: None,
+            }
+        );
     }
 
     #[test]

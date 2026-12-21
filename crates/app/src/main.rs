@@ -13,12 +13,14 @@ mod theme_presets;
 mod ui_details;
 mod ui_graph;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use anyhow::{Context as _, Result};
 use ely_core::theme::{Mode, Theme};
 use gpui::{
-    App, AppContext, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
+    App, AppContext, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowHandle,
     WindowOptions, point, px, size,
 };
 
@@ -26,8 +28,10 @@ use crate::app_view::{
     CloseActiveTab, FocusSearch, GitGraphApp, OpenRepository, QuitApp, RefreshGraph, ToggleDetails,
     ToggleRestoreLastSession, ToggleTheme, ToggleThemePreset, ZoomIn, ZoomOut, ZoomReset,
 };
-use crate::state::load_persisted_state;
+use crate::state::{PersistedState, load_persisted_state};
 use crate::theme_presets::apply_theme_preset;
+
+type LastWindowBounds = Rc<RefCell<Option<WindowBounds>>>;
 
 fn app_menus() -> Vec<Menu> {
     vec![
@@ -79,17 +83,8 @@ fn parse_cli_repos() -> Vec<PathBuf> {
         .collect()
 }
 
-fn launch(initial_repos: Vec<PathBuf>, cx: &mut App) -> Result<()> {
+fn configure_app(cx: &mut App) -> Result<()> {
     ely_core::init(cx).context("初始化 Ely UI 组件库失败")?;
-
-    let persisted = load_persisted_state();
-    apply_theme_preset(persisted.theme_preset, cx);
-    if persisted.dark_mode {
-        Theme::set_mode_now(Mode::Dark, cx);
-    } else {
-        Theme::set_mode_now(Mode::Light, cx);
-    }
-
     cx.bind_keys([
         KeyBinding::new("cmd-q", QuitApp, None),
         KeyBinding::new("cmd-o", OpenRepository, Some("GitGraphApp")),
@@ -104,10 +99,22 @@ fn launch(initial_repos: Vec<PathBuf>, cx: &mut App) -> Result<()> {
     ]);
     cx.on_action(|_: &QuitApp, cx| cx.quit());
     cx.set_menus(app_menus());
+    Ok(())
+}
 
-    let bounds = Bounds::centered(None, size(px(1520.0), px(960.0)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+fn apply_persisted_theme(persisted: &PersistedState, cx: &mut App) {
+    apply_theme_preset(persisted.theme_preset, cx);
+    let mode = if persisted.dark_mode {
+        Mode::Dark
+    } else {
+        Mode::Light
+    };
+    Theme::set_mode_now(mode, cx);
+}
+
+fn main_window_options(bounds: WindowBounds) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(bounds),
         titlebar: Some(TitlebarOptions {
             title: Some("Git Graph RS".into()),
             appears_transparent: true,
@@ -115,27 +122,91 @@ fn launch(initial_repos: Vec<PathBuf>, cx: &mut App) -> Result<()> {
         }),
         window_min_size: Some(size(px(980.0), px(640.0))),
         ..Default::default()
-    };
+    }
+}
 
-    cx.open_window(options, move |window, cx| {
-        cx.new(|cx| GitGraphApp::new(initial_repos, persisted, window, cx))
+fn open_main_window(
+    initial_repos: Vec<PathBuf>,
+    persisted: PersistedState,
+    reopened: bool,
+    bounds: Option<WindowBounds>,
+    last_window_bounds: LastWindowBounds,
+    cx: &mut App,
+) -> Result<WindowHandle<GitGraphApp>> {
+    let bounds = bounds.unwrap_or_else(|| {
+        WindowBounds::centered(None, size(px(1520.0), px(960.0)), cx)
+    });
+    cx.open_window(main_window_options(bounds), move |window, cx| {
+        let last_window_bounds = last_window_bounds.clone();
+        window.on_window_should_close(cx, move |window, _| {
+            *last_window_bounds.borrow_mut() = Some(window.window_bounds());
+            true
+        });
+        if reopened {
+            cx.new(|cx| GitGraphApp::new_reopened(persisted, window, cx))
+        } else {
+            cx.new(|cx| GitGraphApp::new(initial_repos, persisted, window, cx))
+        }
     })
-    .context("打开主窗口失败")?;
+    .context("打开主窗口失败")
+}
 
+fn launch(
+    initial_repos: Vec<PathBuf>,
+    last_window_bounds: LastWindowBounds,
+    cx: &mut App,
+) -> Result<()> {
+    configure_app(cx)?;
+    let persisted = load_persisted_state();
+    apply_persisted_theme(&persisted, cx);
+    open_main_window(
+        initial_repos,
+        persisted,
+        false,
+        None,
+        last_window_bounds,
+        cx,
+    )?;
     cx.activate(true);
     Ok(())
+}
+
+fn reopen_main_window(last_window_bounds: &LastWindowBounds, cx: &mut App) {
+    if !cx.windows().is_empty() {
+        cx.activate(true);
+        return;
+    }
+
+    let persisted = load_persisted_state();
+    apply_persisted_theme(&persisted, cx);
+    let bounds = *last_window_bounds.borrow();
+    if let Err(err) = open_main_window(
+        Vec::new(),
+        persisted,
+        true,
+        bounds,
+        last_window_bounds.clone(),
+        cx,
+    ) {
+        log::error!("failed to reopen main window: {err:#}");
+        cx.quit();
+        return;
+    }
+    cx.activate(true);
 }
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let initial_repos = parse_cli_repos();
+    let last_window_bounds: LastWindowBounds = Rc::new(RefCell::new(None));
+    let reopen_bounds = last_window_bounds.clone();
 
-    gpui_platform::application()
-        .with_assets(ely_core::Assets)
-        .run(move |cx: &mut App| {
-            if let Err(err) = launch(initial_repos, cx) {
-                log::error!("git-graph-app launch error: {err:#}");
-                std::process::exit(1);
-            }
-        });
+    let app = gpui_platform::application().with_assets(ely_core::Assets);
+    app.on_reopen(move |cx| reopen_main_window(&reopen_bounds, cx));
+    app.run(move |cx: &mut App| {
+        if let Err(err) = launch(initial_repos, last_window_bounds, cx) {
+            log::error!("git-graph-app launch error: {err:#}");
+            std::process::exit(1);
+        }
+    });
 }

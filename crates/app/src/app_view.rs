@@ -40,8 +40,8 @@ use crate::repo_tab::{
     load_commit_details, load_file_diff, load_file_line_counts, load_repo_snapshot,
 };
 use crate::state::{
-    DEFAULT_UI_SCALE, MAX_UI_SCALE, MIN_UI_SCALE, PersistedState, RestoreSource, ThemePreset,
-    canonicalize_or_keep, repo_display_name, save_persisted_state, short_hash,
+    DEFAULT_UI_SCALE, MAX_UI_SCALE, MIN_UI_SCALE, PersistedState, RestoreSource, StartupRestore,
+    ThemePreset, canonicalize_or_keep, repo_display_name, save_persisted_state, short_hash,
 };
 use crate::theme_presets::apply_theme_preset;
 use crate::ui_details::render_details_pane;
@@ -102,6 +102,24 @@ impl GitGraphApp {
     ) -> Self {
         Self::init_with_state_path(
             initial_repos,
+            None,
+            persisted,
+            #[cfg(all(test, feature = "render-bench"))]
+            None,
+            window,
+            cx,
+        )
+    }
+
+    pub fn new_reopened(
+        persisted: PersistedState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let reopen_targets = persisted.reopen_session_targets();
+        Self::init_with_state_path(
+            Vec::new(),
+            Some(reopen_targets),
             persisted,
             #[cfg(all(test, feature = "render-bench"))]
             None,
@@ -118,11 +136,12 @@ impl GitGraphApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::init_with_state_path(initial_repos, persisted, state_path, window, cx)
+        Self::init_with_state_path(initial_repos, None, persisted, state_path, window, cx)
     }
 
     fn init_with_state_path(
         initial_repos: Vec<PathBuf>,
+        reopen_targets: Option<StartupRestore>,
         persisted: PersistedState,
         #[cfg(all(test, feature = "render-bench"))] state_path_override: Option<PathBuf>,
         window: &mut Window,
@@ -171,7 +190,9 @@ impl GitGraphApp {
             state_path_override,
         };
 
-        if initial_repos.is_empty() {
+        if let Some(targets) = reopen_targets {
+            app.restore_session_from_targets(targets, cx);
+        } else if initial_repos.is_empty() {
             app.restore_session(cx);
         } else {
             for path in initial_repos {
@@ -268,6 +289,10 @@ impl GitGraphApp {
 
     fn restore_session(&mut self, cx: &mut Context<Self>) {
         let targets = self.persisted.startup_restore_targets();
+        self.restore_session_from_targets(targets, cx);
+    }
+
+    fn restore_session_from_targets(&mut self, targets: StartupRestore, cx: &mut Context<Self>) {
         if targets.source == RestoreSource::None {
             return;
         }
